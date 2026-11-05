@@ -198,8 +198,10 @@ def test_wrong_password_backs_off(router: respx.Router, make, clock: Clock) -> N
 
     async def go() -> None:
         first = await attempt()
-        assert "Wrong Username or Password" in first.message
-        assert PASSWORD not in first.message
+        # Calibre-Web's flash is its text, not this server's: under untrusted.
+        assert first.detail["untrusted"] == {"reason": "Wrong Username or Password"}
+        assert "Wrong Username" not in first.message
+        assert PASSWORD not in str(first.to_dict())
         # Within the backoff: refused without touching the login route.
         clock.now += LOGIN_BACKOFF_MIN - 1
         second = await attempt()
@@ -229,8 +231,9 @@ def test_login_recovers_after_backoff(router: respx.Router, make, clock: Clock) 
     cw, _ = make(FORM)
 
     async def go() -> None:
-        with pytest.raises(AuthFailed, match="wait one minute"):
+        with pytest.raises(AuthFailed) as info:
             await cw.json("/ajax/listbooks")
+        assert "wait one minute" in info.value.detail["untrusted"]["reason"]
         clock.now += LOGIN_BACKOFF_MIN + 1
         await cw.json("/ajax/listbooks")
         assert cw._backoff == 0
@@ -263,6 +266,15 @@ def test_login_page_without_form(router: respx.Router, make) -> None:
     cw, _ = make(FORM)
     with pytest.raises(AuthFailed, match="no login form"):
         run(cw.json("/ajax/listbooks"))
+
+
+def test_login_refused_without_a_flash(router: respx.Router, make) -> None:
+    router.get("/login").mock(return_value=html(login_page()))
+    router.post("/login").mock(return_value=html("<p>refused</p>", 401))
+    cw, _ = make(FORM)
+    with pytest.raises(AuthFailed, match=r"\(HTTP 401\)") as info:
+        run(cw.json("/ajax/listbooks"))
+    assert "untrusted" not in info.value.detail
 
 
 def test_form_mode_with_a_live_session_skips_the_post(router: respx.Router, make) -> None:

@@ -4,7 +4,10 @@ Only structure is read from HTML (element ids, classes, data-* attributes,
 hrefs), never translated text, so the parsers work in every UI language.
 The shapes are Calibre-Web-Automated v4.0.8's (templates/detail.html,
 layout.html, shelf.html; web.py's /ajax/listbooks; opds.py's
-/ajax/book/<uuid> with templates/json.txt; tasks_status.py)."""
+/ajax/book/<uuid> with templates/json.txt; tasks_status.py).
+
+The results are flat: service.py decides which of their text goes under a
+tool result's "untrusted" key."""
 
 from __future__ import annotations
 
@@ -19,13 +22,20 @@ from .errors import UpstreamError
 
 TASK_STATUS = {0: "waiting", 1: "failed", 2: "started", 3: "finished", 4: "ended", 5: "cancelled"}
 ACTIVE = ("waiting", "started")
+# A format that may go into the send route's URL: letters and digits only
+# (EPUB, PDF, AZW and the like). Use with fullmatch.
+SEND_FORMAT = re.compile(r"[A-Za-z0-9]{1,20}")
+# The values a send's convert segment may take: 0 none, 1 from MOBI, 2 from AZW3.
+SEND_CONVERT = (0, 1, 2)
 
 _COUNT_TITLE = re.compile(r"^(.*) \((\d+)\)$", re.S)
 _SHELF_HREF = re.compile(r"/shelf/(\d+)$")
 _MAGIC_HREF = re.compile(r"/magicshelf/(\d+)$")
 _BOOK_HREF = re.compile(r"/book/(\d+)\b")
 _PRIMARY_EMAIL = re.compile(r"window\.cwaUserData\.primaryEmail\s*=\s*(null|\")")
-_FORMAT_PILL = re.compile(r"^(\S+)\s*\((.*)\)$")
+# "EPUB (10.2 MiB)": a Calibre format name (ORIGINAL_EPUB has an underscore)
+# and Jinja's filesizeformat. Anything else is not a format pill.
+_FORMAT_PILL = re.compile(r"([A-Za-z0-9_]{1,20})\s*\(([^()]{1,30})\)")
 _NUMBER = re.compile(r"(\d+(?:[.,]\d+)?)")
 _BLOCKS = ["p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "blockquote", "pre", "section", "article", "table"]
 
@@ -201,9 +211,9 @@ def detail_page(text: str, book_id: int) -> dict[str, Any]:
 
     formats = []
     for pill in doc.select(".formats .meta-pill"):
-        m = _FORMAT_PILL.match(pill.get_text(" ", strip=True))
+        m = _FORMAT_PILL.fullmatch(pill.get_text(" ", strip=True))
         if m:
-            formats.append({"format": m.group(1).upper(), "size": m.group(2)})
+            formats.append({"format": m.group(1).upper(), "size": m.group(2).strip()})
     out["formats"] = formats
 
     out["can_download"] = any(f"/download/{book_id}/" in str(a.get("href", "")) for a in doc.find_all("a"))
@@ -211,15 +221,18 @@ def detail_page(text: str, book_id: int) -> dict[str, Any]:
     email = _PRIMARY_EMAIL.search(text)
     out["ereader_configured"] = None if email is None else email.group(1) == '"'
 
+    # Only choices that can go into the send route's URL as they are: a
+    # format of letters and digits, and a convert value the route knows.
     sendable = []
     for option in doc.select("select#format_selection option"):
-        fmt = str(option.get("value", "")).strip()
-        if fmt:
-            sendable.append({"format": fmt, "convert": _convert(option.get("data-convert"))})
+        choice = _send_option(option.get("value"), option.get("data-convert"))
+        if choice:
+            sendable.append(choice)
     if not sendable:
         button = doc.select_one("#sendToEReaderBtn[data-book-format]")
-        if button is not None and str(button["data-book-format"]).strip():
-            sendable.append({"format": str(button["data-book-format"]).strip(), "convert": _convert(button.get("data-convert"))})
+        choice = _send_option(button.get("data-book-format"), button.get("data-convert")) if button is not None else None
+        if choice:
+            sendable.append(choice)
     out["send_button"] = doc.find(id="sendToEReaderBtn") is not None
     out["sendable"] = sendable
 
@@ -239,6 +252,14 @@ def _convert(value: Any) -> int:
         return int(str(value))
     except ValueError:
         return 0
+
+
+def _send_option(fmt: Any, convert: Any) -> dict[str, Any] | None:
+    name = str(fmt or "").strip()
+    how = _convert(convert)
+    if not SEND_FORMAT.fullmatch(name) or how not in SEND_CONVERT:
+        return None
+    return {"format": name, "convert": how}
 
 
 # ---- /ajax/book/<uuid> -------------------------------------------------------

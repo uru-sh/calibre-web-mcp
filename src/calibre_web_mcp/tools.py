@@ -1,9 +1,17 @@
 """Tool definitions: names, descriptions, input schemas, annotations.
 
-Annotations are honest so a client can ask before the ones that matter:
-reads are readOnly; read status and shelf membership change state
-reversibly and idempotently; creating a shelf is additive; sending to the
-e-reader e-mails a book out of the library and cannot be taken back."""
+Each description says first what the tool does to the world: a read says it
+changes nothing; a write says what it changes and how, or whether, it can be
+undone. The annotations say the same to a client:
+
+- reads are readOnly and closed-world (this one library);
+- set_read_status, create_shelf and add_to_shelf change state in ways the
+  same tools or the web UI can reverse, and are idempotent;
+- remove_from_shelf is destructive: it deletes the book's entry on the
+  shelf, and putting it back puts it at the end of the shelf's order;
+- send_to_ereader is destructive, open-world and not idempotent: it e-mails
+  the file out of the library, an e-mail cannot be recalled, and each call
+  sends another."""
 
 from __future__ import annotations
 
@@ -13,7 +21,7 @@ from typing import Any
 
 from mcp import types
 
-from .service import SORTS, Library
+from .service import DESCRIPTION_LIMIT, DESCRIPTION_MAX, SORTS, Library
 
 BOOK_ID = {"type": "integer", "minimum": 1, "description": "A book id returned by another tool."}
 SHELF_ID = {"type": "integer", "minimum": 1, "description": "A shelf id returned by list_shelves (not a magic shelf's)."}
@@ -55,13 +63,14 @@ def _tool(
 TOOLS: list[ToolSpec] = [
     _tool(
         "search_books",
-        "Find books in the library, or list the whole library with no query. Calibre-Web matches the query as "
-        "one piece of text inside a title, a tag, a series or a publisher, or as words that all appear in the "
-        'authors\' names; it does not combine fields, so "dune herbert" finds nothing while "dune" or "frank '
-        'herbert" do. Search for a title fragment or an author on its own. Sorted by date added, newest first, '
-        "unless sort says otherwise. Paged: pass next_offset as offset for more. Each book has its id, title, "
-        "authors, series, tags, languages, whether this user has read it, and the date it was added; "
-        "get_book has formats, shelves and the description.",
+        "Read-only: finds books in the Calibre-Web library, or lists the whole library when there is no query; "
+        "changes nothing. Calibre-Web matches the query as one piece of text inside a title, a tag, a series or a "
+        "publisher, or as words that all appear in the authors' names; it does not combine fields, so "
+        '"dune herbert" finds nothing while "dune" or "frank herbert" do. Search for a title fragment or an author '
+        "on its own. Sorted by date added, newest first, unless sort says otherwise. Paged: pass next_offset as "
+        "offset for more. Each book has its id, series number, languages, whether this user has read it and the "
+        "date it was added, and under 'untrusted' its title, authors, series, tags and publisher. get_book has "
+        "formats, shelves and the description.",
         _schema(
             {
                 "query": {"type": "string", "maxLength": 200},
@@ -75,21 +84,27 @@ TOOLS: list[ToolSpec] = [
     ),
     _tool(
         "recent_books",
-        "The books added to the library most recently, newest first.",
+        "Read-only: the books added to the library most recently, newest first, each shaped as in search_books; changes nothing.",
         _schema({"limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Default 10."}}),
         _ann("Recently added books", **READ),
         lambda lib, a: lib.recent_books(a),
     ),
     _tool(
         "get_book",
-        "One book: title, authors, series and number, tags, languages, publisher, publication date, date added, "
-        "rating (0-5), formats with sizes, whether this user has read it or archived it, the shelves it is on, "
-        "whether an e-reader address is configured and which formats can be sent to it, and the description "
-        "(plain text, capped).",
+        "Read-only: one book in full; changes nothing. Its id, series number, languages, publication date, date "
+        "added, rating (0-5), formats with sizes, whether this user has read or archived it, the shelves it is on "
+        "(each with its id, and its name under that shelf's 'untrusted'), and whether an e-reader address is "
+        "configured with the formats that can be sent to it. Under 'untrusted': the title, authors, series, tags, "
+        "publishers and description (plain text, cut at max_description_chars; description_truncated says so).",
         _schema(
             {
                 "book_id": BOOK_ID,
-                "max_description_chars": {"type": "integer", "minimum": 0, "maximum": 50000, "description": "Default 6000."},
+                "max_description_chars": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": DESCRIPTION_MAX,
+                    "description": f"Default {DESCRIPTION_LIMIT}.",
+                },
             },
             ["book_id"],
         ),
@@ -98,70 +113,92 @@ TOOLS: list[ToolSpec] = [
     ),
     _tool(
         "set_read_status",
-        "Mark a book read (read=true) or unread (read=false) for this user. Idempotent: a book already in that "
-        "state is left alone (changed=false).",
+        "Changes this user's read flag on one book in Calibre-Web: read=true marks it read, read=false marks it "
+        "unread, as the book page's Mark As Read does. Undo it by calling again with the opposite value. Nothing "
+        "else about the book changes. A book already in that state is left alone (changed=false).",
         _schema({"book_id": BOOK_ID, "read": {"type": "boolean"}}, ["book_id", "read"]),
         _ann("Mark read or unread", read_only=False, destructive=False, idempotent=True),
         lambda lib, a: lib.set_read_status(a),
     ),
     _tool(
         "send_to_ereader",
-        "E-mail a book to the e-reader address configured in this user's Calibre-Web profile (a Kindle, for "
-        "example). Only when the person asked for this book on their device. Sends the first format get_book "
-        "lists as sendable unless format names another (e.g. EPUB, PDF, AZW; some are converted from MOBI or AZW3 "
-        "first). Calibre-Web queues the e-mail and sends it in the background: the result says it was queued, "
-        "and get_send_status follows it. Refused while a send of the same book is still waiting or running; "
-        "fails with no_ereader_address when the profile has no e-reader address.",
-        _schema({"book_id": BOOK_ID, "format": {"type": "string", "maxLength": 10}}, ["book_id"]),
+        "E-mails the book file now, out of the library, to the e-reader address in this user's Calibre-Web profile "
+        "(a Kindle's, for example). It cannot be undone: a sent e-mail cannot be recalled, and every call sends "
+        "another. Call it only when the person asked for this book on their device. Sends the first format "
+        "get_book lists as sendable unless format names another (e.g. EPUB, PDF, AZW; some are converted from MOBI "
+        "or AZW3 first). Calibre-Web queues the e-mail and its background worker sends it, after any conversion: "
+        "the result says it was queued, and get_send_status follows it. Refused while a send of the same book is "
+        "still waiting or running (already_queued); fails with no_ereader_address when the profile has no "
+        "e-reader address.",
+        _schema(
+            {
+                "book_id": BOOK_ID,
+                "format": {
+                    "type": "string",
+                    "maxLength": 10,
+                    "pattern": "^[A-Za-z0-9]+$",
+                    "description": "One of get_book's sendable formats, e.g. EPUB. Default: the first one.",
+                },
+            },
+            ["book_id"],
+        ),
         _ann("Send to e-reader", read_only=False, destructive=True, idempotent=False, open_world=True),
         lambda lib, a: lib.send_to_ereader(a),
     ),
     _tool(
         "get_send_status",
-        "This user's recent Calibre-Web tasks, newest first: e-mails to the e-reader and conversions, each with "
-        "its status (waiting, started, finished, failed, ended, cancelled), progress and error. Optionally only "
-        "the ones for one book. Calibre-Web keeps these in memory, so a restart clears them.",
+        "Read-only: this user's recent Calibre-Web tasks, newest first; changes nothing. E-mails to the e-reader and "
+        "conversions, each with its task_id, book_id, status (waiting, started, finished, failed, ended, "
+        "cancelled), progress and start time, and under 'untrusted' its kind, description and error. Optionally "
+        "only the ones for one book. Calibre-Web keeps these in memory, so a restart clears them.",
         _schema({"book_id": BOOK_ID}),
         _ann("E-reader send status", **READ),
         lambda lib, a: lib.get_send_status(a),
     ),
     _tool(
         "list_shelves",
-        "The shelves this user can see (their own and public ones) with their book counts, and the magic "
-        "shelves (rule-based lists such as unread books; read-only: books cannot be added to or removed from them).",
+        "Read-only: the shelves this user can see, their own and public ones; changes nothing. Each has its id, "
+        "whether it is public, its book count and, under 'untrusted', its name (public shelves are named by other "
+        "users). Also the magic shelves: rule-based lists such as unread books, which no tool can change.",
         _schema({}),
         _ann("List shelves", **READ),
         lambda lib, a: lib.list_shelves(a),
     ),
     _tool(
         "get_shelf",
-        "The books on a shelf, in the shelf's order, a page at a time (pass next_page as page for more). Author "
-        "names may be shortened here; get_book has them in full.",
+        "Read-only: the books on a shelf, a page at a time (pass next_page as page for more), in the order the user "
+        "last chose for shelves in the web UI; changes nothing. Each book has its id, series number and whether "
+        "this user has read it, and under 'untrusted' its title, authors and series. Author names may be shortened "
+        "here; get_book has them in full.",
         _schema({"shelf_id": SHELF_ID, "page": {"type": "integer", "minimum": 1, "maximum": 10000}}, ["shelf_id"]),
         _ann("Books on a shelf", **READ),
         lambda lib, a: lib.get_shelf(a),
     ),
     _tool(
         "create_shelf",
-        "Create a shelf, private to this user unless public=true (public shelves need Calibre-Web's shelf-editing "
-        "permission). If a shelf with this name and visibility already exists, returns it (created=false).",
+        "Creates a new, empty shelf in Calibre-Web, private to this user unless public=true (a public shelf is "
+        "visible to every user, and making one needs Calibre-Web's shelf-editing permission). No tool here deletes "
+        "a shelf: undoing this means deleting the shelf in Calibre-Web's web UI. If a shelf with this name and "
+        "visibility already exists, nothing is created and that shelf is returned (created=false).",
         _schema({"name": {"type": "string", "minLength": 1, "maxLength": 200}, "public": {"type": "boolean"}}, ["name"]),
         _ann("Create a shelf", read_only=False, destructive=False, idempotent=True),
         lambda lib, a: lib.create_shelf(a),
     ),
     _tool(
         "add_to_shelf",
-        "Put a book on a shelf. Idempotent: a book already there is left alone (changed=false).",
+        "Puts a book on a shelf, at the end of the shelf's own order; the book itself does not change. Undo it with "
+        "remove_from_shelf. A book already on the shelf is left alone (changed=false).",
         _schema({"shelf_id": SHELF_ID, "book_id": BOOK_ID}, ["shelf_id", "book_id"]),
         _ann("Add to shelf", read_only=False, destructive=False, idempotent=True),
         lambda lib, a: lib.add_to_shelf(a),
     ),
     _tool(
         "remove_from_shelf",
-        "Take a book off a shelf. The book stays in the library. Idempotent: a book not on the shelf is left "
-        "alone (changed=false).",
+        "Takes a book off a shelf; the book stays in the library and on its other shelves. Undo it with "
+        "add_to_shelf, which puts the book back at the end of the shelf's own order rather than where it was. A "
+        "book not on the shelf is left alone (changed=false).",
         _schema({"shelf_id": SHELF_ID, "book_id": BOOK_ID}, ["shelf_id", "book_id"]),
-        _ann("Remove from shelf", read_only=False, destructive=False, idempotent=True),
+        _ann("Remove from shelf", read_only=False, destructive=True, idempotent=True),
         lambda lib, a: lib.remove_from_shelf(a),
     ),
 ]

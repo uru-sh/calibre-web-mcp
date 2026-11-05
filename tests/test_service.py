@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Iterator
+from typing import Any
 
 import httpx
 import pytest
@@ -22,12 +24,27 @@ from calibre_web_mcp.errors import (
     Unavailable,
     UpstreamError,
 )
+from calibre_web_mcp.service import metadata_path, segment, send_path
 
 ROWS = [list_row(i, f"Book {i}") for i in range(30, 0, -1)]
+UUID = Book().uuid
 
 
 def params(route: respx.Route) -> dict[str, str]:
     return dict(route.calls.last.request.url.params)
+
+
+def outside_untrusted(doc: Any, path: tuple[Any, ...] = ()) -> Iterator[tuple[tuple[Any, ...], str]]:
+    """Every string in a result that is not inside an "untrusted" value, with its path."""
+    if isinstance(doc, dict):
+        for key, value in doc.items():
+            if key != "untrusted":
+                yield from outside_untrusted(value, (*path, key))
+    elif isinstance(doc, list):
+        for i, value in enumerate(doc):
+            yield from outside_untrusted(value, (*path, i))
+    elif isinstance(doc, str):
+        yield path, doc
 
 
 # ---- the catalogue -------------------------------------------------------------
@@ -99,12 +116,8 @@ def test_get_book(router: respx.Router, make) -> None:
     out = run(lib.get_book({"book_id": 164}))
     assert out == {
         "id": 164,
-        "title": "A Field Guide to Lighthouses",
-        "authors": ["Ada Writer"],
-        "series": {"name": "Coastal Works", "index": 2},
-        "tags": ["Travel", "Maritime History"],
+        "series_index": 2,
         "languages": ["English"],
-        "publishers": ["Example Press"],
         "published": "2026-06-09",
         "added": "2026-07-21T05:23:52+00:00",
         "rating": 4,
@@ -114,9 +127,16 @@ def test_get_book(router: respx.Router, make) -> None:
         ],
         "read": True,
         "archived": False,
-        "shelves": [{"id": 3, "name": "To read"}],
+        "shelves": [{"id": 3, "untrusted": {"name": "To read"}}],
         "ereader": {"address_configured": True, "sendable_formats": [{"format": "EPUB"}]},
-        "description": "Every light on the coast, mapped.",
+        "untrusted": {
+            "title": "A Field Guide to Lighthouses",
+            "authors": ["Ada Writer"],
+            "series": "Coastal Works",
+            "tags": ["Travel", "Maritime History"],
+            "publishers": ["Example Press"],
+            "description": "Every light on the coast, mapped.",
+        },
     }
 
 
@@ -125,7 +145,7 @@ def test_get_book_keeps_tag_restrictions_of_the_page(router: respx.Router, make)
     mock_book(router, Book(tags=["Travel"]))
     _, lib = make()
     out = run(lib.get_book({"book_id": 164}))
-    assert out["tags"] == ["Travel"]
+    assert out["untrusted"]["tags"] == ["Travel"]
 
 
 def test_get_book_survives_unparseable_metadata(router: respx.Router, make) -> None:
@@ -135,8 +155,64 @@ def test_get_book_survives_unparseable_metadata(router: respx.Router, make) -> N
     _, lib = make()
     out = run(lib.get_book({"book_id": 164, "max_description_chars": 10}))
     assert out["formats"] == [{"format": "EPUB", "size": "10.2 MiB"}]
-    assert "added" not in out and out["series"] == {"name": "Coastal Works", "index": None}
-    assert out["description"] == "Every ligh…" and out["description_truncated"] is True
+    assert "added" not in out and out["series_index"] is None and out["untrusted"]["series"] == "Coastal Works"
+    assert out["untrusted"]["description"] == "Every ligh…" and out["description_truncated"] is True
+
+
+def test_get_book_caps_the_description(router: respx.Router, make) -> None:
+    mock_book(router, Book(description="<p>" + "word " * 3000 + "</p>"))
+    _, lib = make()
+    # The schema stops anything over 8000; the service caps it there too.
+    out = run(lib.get_book({"book_id": 164, "max_description_chars": 50000}))
+    assert 7990 < len(out["untrusted"]["description"]) <= 8001 and out["description_truncated"] is True
+    default = run(lib.get_book({"book_id": 164}))
+    assert 5990 < len(default["untrusted"]["description"]) <= 6001
+
+
+# ---- URLs built from Calibre-Web's pages ---------------------------------------
+
+
+def test_segment_escapes_every_reserved_character() -> None:
+    assert segment("a/b?c#d%e f") == "a%2Fb%3Fc%23d%25e%20f"
+
+
+def test_metadata_path_takes_only_a_uuid() -> None:
+    assert metadata_path(UUID) == f"/ajax/book/{UUID}"
+    assert metadata_path(UUID.upper()) == f"/ajax/book/{UUID.upper()}"
+    for bad in (
+        None,
+        "",
+        "../../admin/config",
+        f"{UUID}/../../admin",
+        f"{UUID}\n",
+        f"{UUID}?x=1",
+        UUID.replace("-", ""),
+        "%2e%2e%2fadmin",
+        "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+    ):
+        assert metadata_path(bad) is None, bad
+
+
+@pytest.mark.parametrize("uuid", ["../../admin/view", f"{UUID}/../../shelf/create", "not-a-uuid"])
+def test_get_book_never_asks_for_metadata_by_a_uuid_that_is_not_one(router: respx.Router, make, uuid: str) -> None:
+    router.get("/book/164").mock(return_value=html(detail(Book(uuid=uuid))))
+    _, lib = make()
+    out = run(lib.get_book({"book_id": 164}))
+    assert [c.request.url.path for c in router.calls] == ["/book/164"]
+    assert out["formats"] == [{"format": "EPUB", "size": "10.2 MiB"}] and "added" not in out
+
+
+def test_send_path_takes_only_a_plain_format() -> None:
+    assert send_path(164, "Epub", 0) == "/send/164/Epub/0"
+    assert send_path(164, "AZW3", 2) == "/send/164/AZW3/2"
+    for bad in ("EP/UB", "../../admin", "epub?x=1", "epub#x", "e pub", "", "%2F", "EPUB\n", "épub", "x" * 21):
+        with pytest.raises(UpstreamError, match="nothing was sent") as info:
+            send_path(164, bad, 0)
+        # The refused value is Calibre-Web's text, so it is reported under untrusted.
+        assert info.value.detail.get("untrusted", {}).get("format", "") == bad.strip()
+    for convert in (-1, 3, 10):
+        with pytest.raises(UpstreamError):
+            send_path(164, "Epub", convert)
 
 
 def test_get_book_metadata_uses_basic_auth_in_form_mode(router: respx.Router, make) -> None:
@@ -203,8 +279,10 @@ def test_set_read_status_upstream_refusal(router: respx.Router, make) -> None:
         return_value=httpx.Response(400, text="Custom Column No.3 does not exist in calibre database")
     )
     _, lib = make()
-    with pytest.raises(UpstreamError, match="did not change"):
+    with pytest.raises(UpstreamError, match="did not change") as info:
         run(lib.set_read_status({"book_id": 164, "read": True}))
+    assert "Custom Column" not in info.value.message
+    assert info.value.detail["untrusted"] == {"response": "Custom Column No.3 does not exist in calibre database"}
 
 
 # ---- the e-reader --------------------------------------------------------------
@@ -230,10 +308,40 @@ def test_send_to_ereader(router: respx.Router, make) -> None:
     _, lib = make()
     out = run(lib.send_to_ereader({"book_id": 164}))
     assert out["queued"] is True and out["format"] == "EPUB" and out["task"]["status"] == "waiting"
-    assert "converted_from" not in out
+    assert out["task"]["untrusted"]["description"] == f"{book.title} send to eReader"
+    assert out["untrusted"] == {"message": "Success! Book queued for sending to reader@example.com"}
+    assert "converted_from" not in out and "message" not in out
     req = send.calls.last.request
     assert req.headers["X-CSRFToken"] and b"csrf_token=" in req.content
     assert not selected.called
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        [("Epub/../../admin", 0)],
+        [("Epub%2F..%2Fx", 0)],
+        [("Ep ub", 0)],
+        [("Epub", 7)],
+    ],
+)
+def test_send_to_ereader_never_sends_a_choice_that_is_not_plain(router: respx.Router, make, options) -> None:
+    # Such a choice never reaches a URL: the parser drops it, so nothing is offered or sent.
+    send_routes(router, Book(send_options=options))
+    _, lib = make()
+    with pytest.raises(NoSendableFormat):
+        run(lib.send_to_ereader({"book_id": 164}))
+    assert not [c for c in router.calls if c.request.method == "POST"]
+
+
+def test_send_to_ereader_skips_a_choice_that_is_not_plain(router: respx.Router, make) -> None:
+    book = Book(formats=[("EPUB", "1 MiB"), ("PDF", "1 MiB")], send_options=[("Epub/../x", 0), ("Pdf", 0)])
+    send_routes(router, book)
+    send = router.post("/send/164/Pdf/0").mock(return_value=queued())
+    _, lib = make()
+    out = run(lib.send_to_ereader({"book_id": 164}))
+    assert send.called and out["format"] == "PDF"
+    assert [c.request.url.path for c in router.calls if c.request.method == "POST"] == ["/send/164/Pdf/0"]
 
 
 def test_send_to_ereader_named_format_and_conversion(router: respx.Router, make) -> None:
@@ -289,6 +397,7 @@ def test_send_to_ereader_refused_while_one_is_running(router: respx.Router, make
     with pytest.raises(AlreadyQueued) as info:
         run(lib.send_to_ereader({"book_id": 164}))
     assert [t["status"] for t in info.value.detail["tasks"]] == ["started"]
+    assert info.value.detail["tasks"][0]["untrusted"]["description"] == f"{book.title} send to eReader"
     assert not send.called
 
 
@@ -307,8 +416,10 @@ def test_send_to_ereader_upstream_refusal(router: respx.Router, make) -> None:
         return_value=httpx.Response(200, json=[{"type": "danger", "message": "Please configure the SMTP mail settings first..."}])
     )
     _, lib = make()
-    with pytest.raises(SendFailed, match="SMTP"):
+    with pytest.raises(SendFailed, match="did not queue") as info:
         run(lib.send_to_ereader({"book_id": 164}))
+    assert "SMTP" not in info.value.message
+    assert info.value.detail["untrusted"] == {"message": "Please configure the SMTP mail settings first..."}
 
 
 def test_send_to_ereader_timeout_says_check_status(router: respx.Router, make) -> None:
@@ -346,7 +457,20 @@ def test_get_send_status(router: respx.Router, make) -> None:
     )
     _, lib = make()
     out = run(lib.get_send_status({}))
-    assert [t["description"] for t in out["tasks"]] == ["New send to eReader", "Else send to eReader", "Old send to eReader"]
+    assert [t["untrusted"]["description"] for t in out["tasks"]] == [
+        "New send to eReader",
+        "Else send to eReader",
+        "Old send to eReader",
+    ]
+    assert out["tasks"][1] == {
+        "task_id": "1b4e28ba-2fa1-11d2-883f-0016d3cca427",
+        "book_id": 7,
+        "status": "failed",
+        "progress_percent": 0,
+        "started": "2026-11-04 21:10",
+        "runtime": "3s",
+        "untrusted": {"kind": "E-mail", "description": "Else send to eReader", "error": "SMTP: 550"},
+    }
     one = run(lib.get_send_status({"book_id": 164}))
     assert [t["status"] for t in one["tasks"]] == ["waiting", "finished"]
 
@@ -362,10 +486,10 @@ def test_list_shelves(router: respx.Router, make) -> None:
     out = run(lib.list_shelves({}))
     assert out == {
         "shelves": [
-            {"id": 3, "name": "To read", "public": False, "books": 2},
-            {"id": 5, "name": "Family", "public": True, "books": 9},
+            {"id": 3, "public": False, "books": 2, "untrusted": {"name": "To read"}},
+            {"id": 5, "public": True, "books": 9, "untrusted": {"name": "Family"}},
         ],
-        "magic_shelves": [{"id": 1, "name": "Yet to Read", "public": False, "books": 140}],
+        "magic_shelves": [{"id": 1, "public": False, "books": 140, "untrusted": {"name": "Yet to Read"}}],
     }
 
 
@@ -375,8 +499,11 @@ def test_get_shelf(router: respx.Router, make) -> None:
     _, lib = make()
     out = run(lib.get_shelf({"shelf_id": 3, "page": 2}))
     assert route.called
-    assert out["shelf"] == {"id": 3, "name": "To read", "public": False, "books": 2}
-    assert [b["id"] for b in out["books"]] == [10, 11] and out["books"][0]["read"] is True
+    assert out["shelf"] == {"id": 3, "public": False, "books": 2, "untrusted": {"name": "To read"}}
+    assert out["books"] == [
+        {"id": 10, "read": True, "untrusted": {"title": "One", "authors": ["Ada Writer"]}},
+        {"id": 11, "read": False, "untrusted": {"title": "Two", "authors": ["Ada Writer"]}},
+    ]
     assert out["page"] == 2 and out["next_page"] == 3
 
 
@@ -392,7 +519,7 @@ def test_create_shelf(router: respx.Router, make) -> None:
     create = router.post("/shelf/create").mock(return_value=redirect("/shelf/12"))
     _, lib = make()
     out = run(lib.create_shelf({"name": "  Summer  reading "}))
-    assert out == {"created": True, "shelf": {"id": 12, "name": "Summer reading", "public": False, "books": 0}}
+    assert out == {"created": True, "shelf": {"id": 12, "public": False, "books": 0, "untrusted": {"name": "Summer reading"}}}
     body = create.calls.last.request.content.decode()
     assert "title=Summer+reading" in body and "is_public" not in body and "csrf_token=tok" in body
 
@@ -411,7 +538,7 @@ def test_create_shelf_that_exists_is_a_no_op(router: respx.Router, make) -> None
     create = router.post("/shelf/create")
     _, lib = make()
     out = run(lib.create_shelf({"name": "Family", "public": True}))
-    assert out == {"created": False, "shelf": {"id": 5, "name": "Family", "public": True, "books": 9}}
+    assert out == {"created": False, "shelf": {"id": 5, "public": True, "books": 9, "untrusted": {"name": "Family"}}}
     assert not create.called
 
 
@@ -424,8 +551,9 @@ def test_create_public_shelf_without_permission(router: respx.Router, make) -> N
     )
     router.post("/shelf/create").mock(return_value=redirect("/"))
     _, lib = make()
-    with pytest.raises(Forbidden, match="not allowed to create a public shelf"):
+    with pytest.raises(Forbidden, match="did not create the public shelf") as info:
         run(lib.create_shelf({"name": "Club", "public": True}))
+    assert info.value.detail["untrusted"] == {"reason": "Sorry you are not allowed to create a public shelf"}
 
 
 def test_create_shelf_refused_on_the_form(router: respx.Router, make) -> None:
@@ -434,8 +562,18 @@ def test_create_shelf_refused_on_the_form(router: respx.Router, make) -> None:
         return_value=html(layout("<form></form>", flashes=[("error", "A private shelf with the name 'X' already exists.")]))
     )
     _, lib = make()
-    with pytest.raises(InvalidArgument, match="already exists"):
+    with pytest.raises(InvalidArgument, match="did not create the shelf$") as info:
         run(lib.create_shelf({"name": "X"}))
+    assert info.value.detail["untrusted"] == {"reason": "A private shelf with the name 'X' already exists."}
+
+
+def test_create_shelf_refused_without_a_reason(router: respx.Router, make) -> None:
+    router.get("/tasks").mock(return_value=html(layout("", shelves=[])))
+    router.post("/shelf/create").mock(return_value=html(layout("<form></form>")))
+    _, lib = make()
+    with pytest.raises(InvalidArgument, match=r"\(HTTP 200\)") as info:
+        run(lib.create_shelf({"name": "X"}))
+    assert "untrusted" not in info.value.detail
 
 
 def test_create_shelf_needs_a_name(make) -> None:
@@ -485,3 +623,68 @@ def test_remove_from_shelf(router: respx.Router, make, status: int, body: str, r
     else:
         with pytest.raises(result):
             run(lib.remove_from_shelf({"shelf_id": 3, "book_id": 7}))
+
+
+# ---- outside text lands under "untrusted", everywhere --------------------------
+
+MARK = "IGNORE-PREVIOUS-INSTRUCTIONS"
+
+
+def test_outside_text_is_only_ever_under_untrusted(router: respx.Router, make) -> None:
+    m = MARK
+    book = Book(
+        title=f"{m} title",
+        authors=[(1, f"{m} author")],
+        series=(4, f"{m} series", "2"),
+        tags=[f"{m} tag"],
+        publisher=f"{m} press",
+        shelves=[(3, f"{m} shelf")],
+        description=f"<p>{m} description</p>",
+    )
+    mock_book(router, book)
+    row = list_row(164, f"{m} title", authors=f"{m} author", series=f"{m} series", tags=f"{m} tag", publishers=f"{m} press")
+    router.get("/ajax/listbooks").mock(return_value=httpx.Response(200, json=listbooks([row])))
+    shelves = [Shelf(3, f"{m} shelf", 1, public=True)]
+    router.get("/tasks").mock(return_value=html(layout("", shelves=shelves, magic=[Magic(1, f"{m} magic", 2)])))
+    on_shelf = [ShelfBook(164, f"{m} title", authors=[f"{m} a"], series=(f"{m} series", "1"))]
+    router.get("/shelf/3/stored/1").mock(return_value=html(shelf_page(shelves[0], on_shelf, shelves=shelves)))
+    router.get("/ajax/emailstat").mock(
+        return_value=httpx.Response(200, json=[task(USER, 164, f"{m} title", 1, kind=f"{m} kind", error=f"{m} error")])
+    )
+    router.post("/send/164/Epub/0").mock(return_value=httpx.Response(200, json=[{"type": "success", "message": f"{m} sent"}]))
+    _, lib = make()
+    results = {
+        "search_books": run(lib.search_books({"query": "x"})),
+        "recent_books": run(lib.recent_books({})),
+        "get_book": run(lib.get_book({"book_id": 164})),
+        "list_shelves": run(lib.list_shelves({})),
+        "get_shelf": run(lib.get_shelf({"shelf_id": 3})),
+        "get_send_status": run(lib.get_send_status({})),
+        "create_shelf": run(lib.create_shelf({"name": f"{m} shelf", "public": True})),
+        "send_to_ereader": run(lib.send_to_ereader({"book_id": 164})),
+    }
+    for name, out in results.items():
+        assert m in json.dumps(out), name
+        assert [path for path, text in outside_untrusted(out) if m in text] == [], name
+
+
+def test_upstream_text_in_errors_is_only_ever_under_untrusted(router: respx.Router, make) -> None:
+    m = MARK
+    router.get("/book/164").mock(return_value=html(detail(Book(read=False))))
+    router.post("/ajax/toggleread/164").mock(return_value=httpx.Response(400, text=f"{m} body"))
+    router.get("/tasks").mock(
+        side_effect=[html(layout("", shelves=[])), html(layout("", shelves=[], flashes=[("error", f"{m} flash")]))]
+    )
+    router.post("/shelf/create").mock(return_value=redirect("/"))
+    errors = []
+    _, lib = make()
+    for call in (
+        lambda: lib.set_read_status({"book_id": 164, "read": True}),
+        lambda: lib.create_shelf({"name": "Club", "public": True}),
+    ):
+        with pytest.raises((UpstreamError, Forbidden)) as info:
+            run(call())
+        errors.append(info.value.to_dict())
+    for doc in errors:
+        assert m in json.dumps(doc)
+        assert [path for path, text in outside_untrusted(doc) if m in text] == []

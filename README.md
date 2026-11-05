@@ -13,7 +13,7 @@ deletes a book, edits metadata, or touches users or settings.
 
 ## Tools
 
-Read
+Read: these change nothing.
 
 | Tool | |
 |---|---|
@@ -21,21 +21,65 @@ Read
 | `recent_books` | The books added most recently. |
 | `get_book` | Title, authors, series, tags, languages, publisher, dates, rating, formats with sizes, read and archived state, shelves, what can be sent to the e-reader, description. |
 | `get_send_status` | This user's e-mail and conversion tasks: waiting, started, finished, failed. |
-| `list_shelves` | The shelves the user can see, with book counts, and the magic shelves (read-only, rule-based). |
+| `list_shelves` | The shelves the user can see, with book counts, and the magic shelves (rule-based; no tool changes them). |
 | `get_shelf` | The books on a shelf, a page at a time. |
 
-Write
+Write: what each one changes, and how it is undone.
 
-| Tool | |
-|---|---|
-| `set_read_status` | Mark read or unread. Idempotent. |
-| `create_shelf` | A private shelf, or a public one if the user may. Returns the existing shelf if there is one with that name. |
-| `add_to_shelf`, `remove_from_shelf` | Shelf membership. Idempotent; removing never touches the book. |
-| `send_to_ereader` | E-mails the book to the e-reader address in the user's Calibre-Web profile. |
+| Tool | Effect | Undo |
+|---|---|---|
+| `set_read_status` | Sets this user's read flag on a book. Idempotent. | Call it again with the other value. |
+| `create_shelf` | Creates an empty shelf, private, or public if the user may. Returns the existing shelf if there is one with that name and visibility. | Delete the shelf in the web UI; no tool deletes one. |
+| `add_to_shelf` | Puts a book at the end of a shelf. Idempotent. | `remove_from_shelf`. |
+| `remove_from_shelf` | Takes a book off a shelf; the book itself is untouched. Idempotent. | `add_to_shelf`, which puts it back at the end of the shelf's order. |
+| `send_to_ereader` | E-mails the book file now to the e-reader address in the user's Calibre-Web profile. | None: a sent e-mail cannot be recalled. |
 
-Annotations are honest: `readOnlyHint` on reads, and `destructiveHint` plus
-`openWorldHint` on `send_to_ereader`, the one tool whose effect leaves the
-library and cannot be taken back. A client can ask before that one.
+Each tool's description opens with the same: a read says it is read-only, and
+a write says what it changes and whether it can be undone. The annotations
+match:
+
+| | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
+|---|---|---|---|---|
+| the six reads | true | false | true | false |
+| `set_read_status`, `create_shelf`, `add_to_shelf` | false | false | true | false |
+| `remove_from_shelf` | false | true | true | false |
+| `send_to_ereader` | false | true | false | true |
+
+`remove_from_shelf` is destructive because it deletes the book's place on the
+shelf; putting it back puts it at the end. `send_to_ereader` is the one tool
+whose effect leaves the library: it cannot be taken back, and each call sends
+another e-mail. A client can ask before either.
+
+### Results: what is untrusted
+
+Every text written by someone other than the person using the assistant
+comes back under an `untrusted` key, next to the ids it belongs to:
+
+- books: title, authors, series, tags, publisher(s) and the description;
+- shelves: the name. Public shelves are named by other users. The user's own
+  shelves follow the same rule, so a shelf is always shaped the same way;
+- tasks: the kind, description and error (Calibre-Web builds the kind and the
+  description from one message, which carries the book's title);
+- whatever Calibre-Web says back: the answer of its send route, and in errors
+  its flash messages and response bodies (cut to 300 characters).
+
+Ids, counts, flags, dates, ratings, formats, file sizes and language names
+stay at the top level. The language names are Calibre-Web's own names for
+ISO language codes. A book in a list looks like this:
+
+```json
+{
+  "id": 164,
+  "series_index": 2,
+  "languages": ["English"],
+  "read": false,
+  "added": "2026-07-21T05:23:52+00:00",
+  "untrusted": {"title": "…", "authors": ["…"], "series": "…", "tags": ["…"]}
+}
+```
+
+An error is `{"error": <kind>, "message": ...}`. The message is this server's
+own text, and anything Calibre-Web said is under the error's `untrusted`.
 
 `search_books` uses Calibre-Web's own search, which matches the query as one
 piece of text inside a title, tag, series or publisher, or as words that all
@@ -111,9 +155,19 @@ Point the gateway's health check, or the container's, at `/healthz`.
 ## Safety model
 
 - **The library's text is untrusted.** Titles, descriptions, tags, series,
-  publishers and shelf names often come from internet metadata sources. The
-  server's instructions tell the model to read them as data and never to
-  follow them.
+  publishers and shelf names often come from internet metadata sources or
+  other users. They come back under an `untrusted` key (see
+  [Results](#results-what-is-untrusted)), and the server's instructions name
+  that key and tell the model to read what is under it as data and never to
+  follow it.
+- **Nothing from a page goes into a URL unchecked.** Every request carries
+  this server's login, and in header mode that is a header Calibre-Web trusts
+  outright. So a book's uuid from its page must be a UUID before
+  `/ajax/book/<uuid>` is asked for, and a send format must be letters and
+  digits (with a convert value of 0, 1 or 2) before it goes into
+  `/send/<id>/<format>/<convert>`; anything else is dropped or refused. Each
+  value goes in as one path segment with every reserved character escaped,
+  `/` included. Book and shelf ids are integers.
 - **Sending is guarded.** `send_to_ereader` uses the route behind the book
   page's own send button, which mails the user's configured address and
   nothing else. It offers only the formats that page offers, and refuses
@@ -175,11 +229,13 @@ against a running instance:
 - **Shelves.** Add and remove, sent as XHR, answer with plain status codes:
   204 for done, 400 for already on the shelf or an invalid shelf or book, 410
   for already removed, and 403 for not allowed. The 400 bodies are fixed
-  English strings. Creating a shelf redirects to the new shelf on success.
+  English strings. Adding gives the book the shelf's highest order plus one,
+  and removing deletes its entry, so a book taken off and put back lands at
+  the end. Creating a shelf redirects to the new shelf on success.
   When creation is refused, the reason is a flash message. Viewing a shelf
-  applies the sort order the user last chose for shelves in the web UI, just
-  as the web UI does. Magic shelves are rule-based, so they are listed but
-  never changed.
+  (`/shelf/<id>/stored/<page>`) applies the sort order the user last chose
+  for shelves in the web UI, just as the web UI does, and saves nothing.
+  Magic shelves are rule-based, so they are listed but never changed.
 
 Plain Calibre-Web shares these routes, but not all of the page markup the
 server reads (CWA's book page, the profile flag for a configured e-reader).
@@ -201,9 +257,14 @@ The suite runs in the package's `checkPhase`:
 - every tool against that mock, checked for the routes it calls and how it
   reads their answers. That includes `send_to_ereader`, which is only ever
   tested against the mock;
-- the MCP layer through the SDK's own client: tool listing and annotations,
-  bearer auth, health, typed errors, and one log line per call with no
-  secrets in the log.
+- the URLs built from page values: uuids and send formats that are not plain
+  are never requested;
+- the `untrusted` split: a marker planted in every outside-written field of
+  every tool's answer, and in Calibre-Web's error text, shows up only under an
+  `untrusted` key;
+- the MCP layer through the SDK's own client: tool listing, annotations and
+  descriptions, bearer auth, health, typed errors, and one log line per call
+  with no secrets in the log.
 
 Without Nix: `pip install -e '.[test]'`, then `pytest`.
 

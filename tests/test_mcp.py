@@ -20,6 +20,7 @@ from mcp import ClientSession, types
 from mcp.client.streamable_http import streamable_http_client
 from pages import Book, book_json, detail, layout, list_row, listbooks
 
+from calibre_web_mcp import __version__
 from calibre_web_mcp.client import CalibreWeb
 from calibre_web_mcp.server import INSTRUCTIONS, build_app
 from calibre_web_mcp.service import Library
@@ -36,7 +37,7 @@ EXPECTED = {
     "get_shelf": (True, False, True, False),
     "create_shelf": (False, False, True, False),
     "add_to_shelf": (False, False, True, False),
-    "remove_from_shelf": (False, False, True, False),
+    "remove_from_shelf": (False, True, True, False),
 }
 
 
@@ -90,14 +91,33 @@ def test_tools_and_annotations(server: Running) -> None:
 
     init, listed = call(server.base, fn)
     assert init.serverInfo.name == "calibre-web-mcp"
+    assert init.serverInfo.version == __version__ == "0.2.0"
     assert init.instructions == INSTRUCTIONS
-    assert "untrusted" in INSTRUCTIONS and "send_to_ereader" in INSTRUCTIONS
+    assert 'under an "untrusted" key' in INSTRUCTIONS and "cannot be recalled" in INSTRUCTIONS
     got = {t.name: t for t in listed.tools}
     assert set(got) == set(EXPECTED)
     for name, (ro, destructive, idem, open_world) in EXPECTED.items():
         a = got[name].annotations
         assert (a.readOnlyHint, a.destructiveHint, a.idempotentHint, a.openWorldHint) == (ro, destructive, idem, open_world), name
         assert got[name].inputSchema["additionalProperties"] is False
+
+
+def test_descriptions_say_what_each_tool_does(server: Running) -> None:
+    async def fn(session: ClientSession, _: Any) -> types.ListToolsResult:
+        return await session.list_tools()
+
+    got = {t.name: t for t in call(server.base, fn).tools}
+    for name, tool in got.items():
+        text = tool.description or ""
+        # A read says so up front; a write never claims to be one, and says how it is undone (or that it cannot be).
+        assert text.startswith("Read-only: ") == tool.annotations.readOnlyHint, name
+        if not tool.annotations.readOnlyHint:
+            assert "undo" in text.lower(), name
+    send = got["send_to_ereader"].description or ""
+    assert send.startswith("E-mails the book file now") and "cannot be undone" in send and "cannot be recalled" in send
+    assert "only when the person asked" in send
+    assert got["get_book"].inputSchema["properties"]["max_description_chars"]["maximum"] == 8000
+    assert got["send_to_ereader"].inputSchema["properties"]["format"]["pattern"] == "^[A-Za-z0-9]+$"
 
 
 def test_bearer_auth_and_health(server: Running) -> None:
@@ -128,12 +148,10 @@ def test_search_round_trip(server: Running) -> None:
     assert result.structuredContent == json.loads(result.content[0].text)
     assert result.structuredContent["books"][0] == {
         "id": 5,
-        "title": "Tide Tables",
-        "authors": ["Ada Writer"],
-        "tags": ["Travel"],
         "languages": ["English"],
         "read": False,
         "added": "2026-07-21T05:23:52+00:00",
+        "untrusted": {"title": "Tide Tables", "authors": ["Ada Writer"], "tags": ["Travel"]},
     }
 
 
@@ -148,14 +166,17 @@ def test_errors_are_typed(server: Running) -> None:
             await session.call_tool("send_to_ereader", {"book_id": 164}),
             await session.call_tool("get_book", {"book_id": "nine"}),
             await session.call_tool("no_such_tool", {}),
+            await session.call_tool("send_to_ereader", {"book_id": 164, "format": "../epub"}),
+            await session.call_tool("get_book", {"book_id": 164, "max_description_chars": 50000}),
         ]
 
-    missing, no_reader, bad, unknown = call(server.base, fn)
+    missing, no_reader, bad, unknown, bad_format, too_long = call(server.base, fn)
     assert missing.isError and missing.structuredContent["error"] == "not_found"
     assert no_reader.isError and no_reader.structuredContent["error"] == "no_ereader_address"
     assert json.loads(no_reader.content[0].text)["error"] == "no_ereader_address"
     assert bad.isError
     assert unknown.isError
+    assert bad_format.isError and too_long.isError
     assert not send.called
 
 

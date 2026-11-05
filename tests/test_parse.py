@@ -94,6 +94,19 @@ def test_detail_page_variants() -> None:
     assert no_series["series"] is None and no_series["description_html"] is None
 
 
+def test_detail_page_keeps_only_send_choices_that_fit_a_url() -> None:
+    odd = [("Epub/../../admin", 0), ("Ep%2Fub", 0), ("Ep ub", 0), ("Épub", 0), ("Pdf", 9), ("Azw3", 2), ("Pdf", 0)]
+    page = parse.detail_page(detail(Book(send_options=odd)), 164)
+    assert page["sendable"] == [{"format": "Azw3", "convert": 2}, {"format": "Pdf", "convert": 0}]
+    direct = parse.detail_page(detail(Book(additional_emails=False, send_options=[("../epub", 0)])), 164)
+    assert direct["sendable"] == [] and direct["send_button"]
+
+
+def test_detail_page_format_pills_are_format_names() -> None:
+    page = parse.detail_page(detail(Book(formats=[("EPUB", "1 MiB"), ("ORIGINAL_EPUB", "2 MiB"), ("A B", "3 MiB")])), 164)
+    assert page["formats"] == [{"format": "EPUB", "size": "1 MiB"}, {"format": "ORIGINAL_EPUB", "size": "2 MiB"}]
+
+
 def test_detail_page_unexpected() -> None:
     with pytest.raises(UpstreamError):
         parse.detail_page(layout("<p>no book here</p>"), 1)

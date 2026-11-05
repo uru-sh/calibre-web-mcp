@@ -38,7 +38,7 @@ import httpx
 
 from . import __version__
 from .config import FormAuth, HeaderAuth, Settings
-from .errors import AuthFailed, CalibreError, Unavailable, UpstreamError
+from .errors import AuthFailed, CalibreError, Unavailable, UpstreamError, upstream_text
 
 LOGIN_BACKOFF_MIN = 60.0
 LOGIN_BACKOFF_MAX = 3600.0
@@ -233,8 +233,9 @@ class CalibreWeb:
         if is_csrf_failure(resp):
             raise AuthFailed("Calibre-Web refused the login form's CSRF token")
         reasons = danger_flashes(resp.text) if resp.status_code == 200 else []
-        reason = reasons[-1] if reasons else f"HTTP {resp.status_code}"
-        raise AuthFailed(f"Calibre-Web refused the login for CALIBRE_WEB_USER: {reason}")
+        if reasons:
+            raise AuthFailed("Calibre-Web refused the login for CALIBRE_WEB_USER", **upstream_text(reason=reasons[-1]))
+        raise AuthFailed(f"Calibre-Web refused the login for CALIBRE_WEB_USER (HTTP {resp.status_code})")
 
     def _auth_failed(self) -> AuthFailed:
         if isinstance(self.auth, HeaderAuth):

@@ -1,8 +1,20 @@
-"""Typed errors. Every failure a tool reports has a `kind` the model can act on."""
+"""Typed errors. Every failure a tool reports has a `kind` the model can act on.
+
+The message is this server's own text. Anything Calibre-Web said (a flash
+message, a response body, the answer of its send route) goes under the
+error's "untrusted" key instead, through `upstream_text`."""
 
 from __future__ import annotations
 
 from typing import Any
+
+UPSTREAM_TEXT_LIMIT = 300
+
+
+def upstream_text(**texts: str | None) -> dict[str, Any]:
+    """Text Calibre-Web sent, for an error's detail or a result: {"untrusted": {...}}, or {} when it sent none."""
+    said = {key: text.strip()[:UPSTREAM_TEXT_LIMIT] for key, text in texts.items() if text and text.strip()}
+    return {"untrusted": said} if said else {}
 
 
 class CalibreError(Exception):
