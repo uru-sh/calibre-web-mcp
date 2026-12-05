@@ -9,7 +9,7 @@
 
 python3Packages.buildPythonApplication {
   pname = "calibre-web-mcp";
-  version = "0.2.0";
+  version = "0.3.0";
   pyproject = true;
 
   src = lib.fileset.toSource {
@@ -27,6 +27,7 @@ python3Packages.buildPythonApplication {
   dependencies = with python3Packages; [
     beautifulsoup4
     httpx
+    jsonschema
     mcp
     starlette
     uvicorn

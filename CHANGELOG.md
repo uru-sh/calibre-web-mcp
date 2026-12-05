@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 — 2026-12-05
+
+No tool changes its name, arguments or result.
+
+- Built on the MCP Python SDK 2 (was 1.26) and NixOS 26.11.
+- The SDK no longer checks a call's arguments against the tool's input schema,
+  so the server does, with `jsonschema`, before the tool runs. Arguments that
+  do not fit come back as an error result reading `Input validation error:
+  <message>`, as before, and nothing is sent to Calibre-Web.
+
 ## 0.2.0 — 2026-11-05
 
 Results change shape: a caller reading titles, authors or shelf names at the

@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from mcp import types
-from mcp.server.lowlevel import Server
+from mcp.server import Server, ServerRequestContext
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -67,34 +67,45 @@ def _error(err: CalibreError) -> types.CallToolResult:
     doc = err.to_dict()
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=json.dumps(doc, ensure_ascii=False))],
-        structuredContent=doc,
-        isError=True,
+        structured_content=doc,
+        is_error=True,
     )
 
 
 def _ok(doc: dict[str, Any]) -> types.CallToolResult:
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=json.dumps(doc, ensure_ascii=False))],
-        structuredContent=doc,
-        isError=False,
+        structured_content=doc,
+        is_error=False,
+    )
+
+
+def _invalid(problem: str) -> types.CallToolResult:
+    """Arguments that do not fit the tool's input schema: an error result the model can read and correct."""
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=f"Input validation error: {problem}")],
+        is_error=True,
     )
 
 
 def build_server(library: Library) -> Server:
-    server: Server = Server("calibre-web-mcp", version=__version__, instructions=INSTRUCTIONS)
+    async def list_tools(_: ServerRequestContext, __: types.PaginatedRequestParams | None) -> types.ListToolsResult:
+        return types.ListToolsResult(tools=[t.tool for t in TOOLS])
 
-    @server.list_tools()
-    async def list_tools() -> list[types.Tool]:
-        return [t.tool for t in TOOLS]
-
-    @server.call_tool(validate_input=True)
-    async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+    async def call_tool(_: ServerRequestContext, params: types.CallToolRequestParams) -> types.CallToolResult:
+        name, arguments = params.name, params.arguments or {}
         spec = BY_NAME.get(name)
         if spec is None:
             return _error(CalibreError(f"no tool named {name!r}"))
+        # The SDK no longer checks arguments against the schema: every tool's
+        # code relies on it (types, required keys, no extra keys).
+        problem = spec.problem(arguments)
+        if problem is not None:
+            _log_call(name, "invalid_input", time.monotonic())
+            return _invalid(problem)
         started = time.monotonic()
         try:
-            result = await spec.call(library, arguments or {})
+            result = await spec.call(library, arguments)
         except CalibreError as err:
             _log_call(name, err.kind, started)
             return _error(err)
@@ -105,7 +116,13 @@ def build_server(library: Library) -> Server:
         _log_call(name, "ok", started)
         return _ok(result)
 
-    return server
+    return Server(
+        "calibre-web-mcp",
+        version=__version__,
+        instructions=INSTRUCTIONS,
+        on_list_tools=list_tools,
+        on_call_tool=call_tool,
+    )
 
 
 def _log_call(name: str, outcome: str, started: float) -> None:
