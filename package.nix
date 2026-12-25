@@ -47,7 +47,7 @@ python3Packages.buildPythonApplication {
 
   meta = {
     description = "MCP server for Calibre-Web: search the library, read status, shelves, send to e-reader";
-    homepage = "https://github.com/daedalus-sh/calibre-web-mcp";
+    homepage = "https://github.com/uru-sh/calibre-web-mcp";
     license = lib.licenses.mit;
     mainProgram = "calibre-web-mcp";
     platforms = lib.platforms.linux;
