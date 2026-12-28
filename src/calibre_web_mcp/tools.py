@@ -77,8 +77,8 @@ TOOLS: list[ToolSpec] = [
         "changes nothing. Calibre-Web matches the query as one piece of text inside a title, a tag, a series or a "
         "publisher, or as words that all appear in the authors' names; it does not combine fields, so "
         '"dune herbert" finds nothing while "dune" or "frank herbert" do. Search for a title fragment or an author '
-        "on its own. Sorted by date added, newest first, unless sort says otherwise. Paged: pass next_offset as "
-        "offset for more. Each book has its id, series number, languages, whether this user has read it and the "
+        "on its own. Archived books show up only in a search. Sorted by date added, newest first, unless sort says "
+        "otherwise; 'series' needs Calibre-Web's edit permission. Paged: pass next_offset as offset for more. Each book has its id, series number, languages, whether this user has read it and the "
         "date it was added, and under 'untrusted' its title, authors, series, tags and publisher. get_book has "
         "formats, shelves and the description.",
         _schema(
@@ -124,7 +124,7 @@ TOOLS: list[ToolSpec] = [
     _tool(
         "set_read_status",
         "Changes this user's read flag on one book in Calibre-Web: read=true marks it read, read=false marks it "
-        "unread, as the book page's Mark As Read does. Undo it by calling again with the opposite value. Nothing "
+        "unread, as the book page does. Undo it by calling again with the opposite value. Nothing "
         "else about the book changes. A book already in that state is left alone (changed=false).",
         _schema({"book_id": BOOK_ID, "read": {"type": "boolean"}}, ["book_id", "read"]),
         _ann("Mark read or unread", read_only=False, destructive=False, idempotent=True),
@@ -160,7 +160,7 @@ TOOLS: list[ToolSpec] = [
         "Read-only: this user's recent Calibre-Web tasks, newest first; changes nothing. E-mails to the e-reader and "
         "conversions, each with its task_id, book_id, status (waiting, started, finished, failed, ended, "
         "cancelled), progress and start time, and under 'untrusted' its kind, description and error. Optionally "
-        "only the ones for one book. Calibre-Web keeps these in memory, so a restart clears them.",
+        "only the ones for one book. Calibre-Web keeps these in memory only, so an older one may be gone.",
         _schema({"book_id": BOOK_ID}),
         _ann("E-reader send status", **READ),
         lambda lib, a: lib.get_send_status(a),
@@ -176,10 +176,9 @@ TOOLS: list[ToolSpec] = [
     ),
     _tool(
         "get_shelf",
-        "Read-only: the books on a shelf, a page at a time (pass next_page as page for more), in the order the user "
-        "last chose for shelves in the web UI; changes nothing. Each book has its id, series number and whether "
-        "this user has read it, and under 'untrusted' its title, authors and series. Author names may be shortened "
-        "here; get_book has them in full.",
+        "Read-only: the books on a shelf, a page at a time (pass next_page as page for more), in the shelf's own "
+        "order; changes nothing. Each book has its id, series number and whether this user has read it, and under "
+        "'untrusted' its title, authors and series.",
         _schema({"shelf_id": SHELF_ID, "page": {"type": "integer", "minimum": 1, "maximum": 10000}}, ["shelf_id"]),
         _ann("Books on a shelf", **READ),
         lambda lib, a: lib.get_shelf(a),
@@ -190,7 +189,7 @@ TOOLS: list[ToolSpec] = [
         "visible to every user, and making one needs Calibre-Web's shelf-editing permission). No tool here deletes "
         "a shelf: undoing this means deleting the shelf in Calibre-Web's web UI. If a shelf with this name and "
         "visibility already exists, nothing is created and that shelf is returned (created=false).",
-        _schema({"name": {"type": "string", "minLength": 1, "maxLength": 200}, "public": {"type": "boolean"}}, ["name"]),
+        _schema({"name": {"type": "string", "minLength": 1, "maxLength": 100}, "public": {"type": "boolean"}}, ["name"]),
         _ann("Create a shelf", read_only=False, destructive=False, idempotent=True),
         lambda lib, a: lib.create_shelf(a),
     ),

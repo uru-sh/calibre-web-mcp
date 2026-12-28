@@ -1,5 +1,5 @@
 {
-  description = "MCP server for Calibre-Web (and Calibre-Web-Automated)";
+  description = "MCP server for Calibre-Web-Automated v5";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 

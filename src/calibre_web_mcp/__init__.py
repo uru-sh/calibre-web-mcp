@@ -1,3 +1,3 @@
-"""An MCP server for Calibre-Web (and Calibre-Web-Automated)."""
+"""An MCP server for Calibre-Web-Automated v5."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

@@ -16,10 +16,10 @@ import httpx2
 import pytest
 import respx
 import uvicorn
-from conftest import BASE, FORM, PASSWORD, TOKEN, html, redirect, settings
+from api import book, csrf, ereaders, error, listing, ok, plain_book, unauthorized
+from conftest import BASE, FORM, PASSWORD, TOKEN, settings
 from mcp import ClientSession, types
 from mcp.client.streamable_http import streamable_http_client
-from pages import Book, book_json, detail, layout, list_row, listbooks
 
 from calibre_web_mcp import __version__
 from calibre_web_mcp.client import CalibreWeb
@@ -92,7 +92,7 @@ def test_tools_and_annotations(server: Running) -> None:
 
     init, listed = call(server.base, fn)
     assert init.server_info.name == "calibre-web-mcp"
-    assert init.server_info.version == __version__ == "0.3.0"
+    assert init.server_info.version == __version__ == "0.4.0"
     assert init.instructions == INSTRUCTIONS
     assert 'under an "untrusted" key' in INSTRUCTIONS and "cannot be recalled" in INSTRUCTIONS
     got = {t.name: t for t in listed.tools}
@@ -127,24 +127,24 @@ def test_descriptions_say_what_each_tool_does(server: Running) -> None:
 
 
 def test_bearer_auth_and_health(server: Running) -> None:
-    server.router.get("/ajax/listbooks").mock(return_value=httpx.Response(200, json=listbooks([], total=3)))
+    server.router.get("/books").mock(return_value=ok(listing([1], total=3)))
     with httpx.Client() as http:
         assert http.post(f"{server.base}/mcp", json={}).status_code == 401
         assert http.post(f"{server.base}/mcp", json={}, headers={"Authorization": "Bearer wrong-token-000000"}).status_code == 401
         r = http.get(f"{server.base}/healthz")
         assert (r.status_code, r.text) == (200, "ok")
-        server.router.get("/ajax/listbooks").mock(return_value=redirect("/login"))
+        server.router.get("/books").mock(return_value=unauthorized())
         r = http.get(f"{server.base}/healthz")
         assert (r.status_code, r.text) == (503, "unavailable: auth_failed")
-        server.router.get("/ajax/listbooks").mock(side_effect=httpx.ConnectError("down"))
+        server.router.get("/books").mock(side_effect=httpx.ConnectError("down"))
         r = http.get(f"{server.base}/healthz")
         assert (r.status_code, r.text) == (503, "unavailable: calibre_unavailable")
 
 
 def test_search_round_trip(server: Running) -> None:
-    server.router.get("/ajax/listbooks").mock(
-        return_value=httpx.Response(200, json=listbooks([list_row(5, "Tide Tables", tags="Travel")], total=1))
-    )
+    server.router.get("/search").mock(return_value=ok(listing([5])))
+    tides = plain_book(5, "Tide Tables") | {"tags": [{"id": 1, "name": "Travel"}]}
+    server.router.get("/books/5").mock(return_value=ok(tides))
 
     async def fn(session: ClientSession, _: Any) -> types.CallToolResult:
         return await session.call_tool("search_books", {"query": "tide"})
@@ -162,9 +162,9 @@ def test_search_round_trip(server: Running) -> None:
 
 
 def test_errors_are_typed(server: Running) -> None:
-    server.router.get("/book/9").mock(return_value=redirect("/"))
-    server.router.get("/book/164").mock(return_value=html(detail(Book(), email=None)))
-    send = server.router.post(path__regex=r"^/send")
+    server.router.get("/books/9").mock(return_value=error(404, "not_found", "Book not found"))
+    server.router.get("/ereaders").mock(return_value=ok(ereaders(("Epub", 0), emails=())))
+    send = server.router.post("/books/164/send")
 
     async def fn(session: ClientSession, _: Any) -> list[types.CallToolResult]:
         return [
@@ -214,8 +214,8 @@ def test_arguments_are_checked_against_the_schema(server: Running) -> None:
 
 
 def test_a_bug_in_a_tool_does_not_take_the_server_down(server: Running) -> None:
-    server.router.get("/book/164").mock(side_effect=RuntimeError("boom"))
-    server.router.get("/ajax/listbooks").mock(return_value=httpx.Response(200, json=listbooks([])))
+    server.router.get("/books/164").mock(side_effect=RuntimeError("boom"))
+    server.router.get("/books").mock(return_value=ok(listing([])))
 
     async def fn(session: ClientSession, _: Any) -> list[types.CallToolResult]:
         return [await session.call_tool("get_book", {"book_id": 164}), await session.call_tool("recent_books", {})]
@@ -230,13 +230,11 @@ def test_a_bug_in_a_tool_does_not_take_the_server_down(server: Running) -> None:
 
 def test_one_log_line_per_call_and_no_secrets(router: respx.Router, caplog: pytest.LogCaptureFixture) -> None:
     secret_cookie = "session=.eJyrVkrOz0-SECRETCOOKIE.zz; HttpOnly; Path=/"
-    router.get("/login").mock(return_value=html(layout("", csrf="login-tok"), **{"set-cookie": secret_cookie}))
-    router.post("/login").mock(return_value=redirect("/"))
-    router.get("/book/164").mock(return_value=html(detail(Book(description="<p>BODY-MARKER text</p>"))))
-    router.get(f"/ajax/book/{Book().uuid}").mock(
-        return_value=httpx.Response(200, text=book_json(Book(description="<p>BODY-MARKER</p>")))
-    )
-    router.get("/book/1").mock(return_value=redirect("/"))
+    router.get("/auth/csrf").mock(return_value=csrf("login-tok", **{"set-cookie": secret_cookie}))
+    router.post("/auth/login").mock(return_value=ok({"user": {}}))
+    router.get("/books/164").mock(return_value=ok(book(description_html="<p>BODY-MARKER text</p>")))
+    router.get("/ereaders").mock(return_value=ok(ereaders(("Epub", 0))))
+    router.get("/books/1").mock(return_value=error(404, "not_found"))
     caplog.set_level(logging.INFO, logger="calibre_web_mcp")
     running = serve(router, FORM)
     srv = next(running)
@@ -255,5 +253,5 @@ def test_one_log_line_per_call_and_no_secrets(router: respx.Router, caplog: pyte
     assert calls[0].startswith("tool=get_book outcome=ok duration_ms=")
     assert calls[1].startswith("tool=get_book outcome=not_found duration_ms=")
     text = "\n".join(r.getMessage() for r in caplog.records)
-    for secret in (PASSWORD, TOKEN, "SECRETCOOKIE", "BODY-MARKER", "login-tok", BASE.split("//")[1] + "/login"):
+    for secret in (PASSWORD, TOKEN, "SECRETCOOKIE", "BODY-MARKER", "login-tok", BASE.split("//")[1]):
         assert secret not in text

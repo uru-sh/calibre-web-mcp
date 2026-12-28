@@ -1,12 +1,14 @@
 # calibre-web-mcp
 
 An [MCP](https://modelcontextprotocol.io) server that gives an AI assistant
-your [Calibre-Web](https://github.com/janeczku/calibre-web) library, built
-for [Calibre-Web-Automated](https://github.com/crocodilestick/Calibre-Web-Automated)
-(CWA): find books and look them up, see what is new, mark books read or
+your [Calibre-Web-Automated](https://github.com/crocodilestick/Calibre-Web-Automated)
+(CWA) library: find books and look them up, see what is new, mark books read or
 unread, keep shelves, and send a book to your e-reader.
 
-It logs in to Calibre-Web as one user and uses the same routes the web UI
+**It needs CWA v5.0.0 or newer**, whose JSON API it uses. Older versions, and
+plain Calibre-Web, do not have that API.
+
+It logs in to Calibre-Web as one user and uses the same API the web UI
 uses, so that user's permissions apply unchanged. It speaks MCP over
 streamable HTTP behind a bearer token and keeps nothing on disk. No tool
 deletes a book, edits metadata, or touches users or settings.
@@ -17,7 +19,7 @@ Read: these change nothing.
 
 | Tool | |
 |---|---|
-| `search_books` | Search, or list the whole library; sorted by date added (newest first), title, author or series; paged. |
+| `search_books` | Search, or list the whole library; sorted by date added (newest first), title, author or series (series needs the edit permission); paged. |
 | `recent_books` | The books added most recently. |
 | `get_book` | Title, authors, series, tags, languages, publisher, dates, rating, formats with sizes, read and archived state, shelves, what can be sent to the e-reader, description. |
 | `get_send_status` | This user's e-mail and conversion tasks: waiting, started, finished, failed. |
@@ -60,8 +62,7 @@ comes back under an `untrusted` key, next to the ids it belongs to:
   shelves follow the same rule, so a shelf is always shaped the same way;
 - tasks: the kind, description and error (Calibre-Web builds the kind and the
   description from one message, which carries the book's title);
-- whatever Calibre-Web says back: the answer of its send route, and in errors
-  its flash messages and response bodies (cut to 300 characters).
+- whatever Calibre-Web says in an error (cut to 300 characters).
 
 Ids, counts, flags, dates, ratings, formats, file sizes and language names
 stay at the top level. The language names are Calibre-Web's own names for
@@ -89,7 +90,7 @@ so, so the model searches for one thing at a time.
 
 ## Running it
 
-Requirements: a Calibre-Web or CWA instance, and Python 3.12+ with the
+Requirements: CWA v5.0.0 or newer, and Python 3.12+ with the
 dependencies in `pyproject.toml`, or Nix:
 
 ```sh
@@ -120,9 +121,8 @@ required setting is missing or when the settings mix the two modes.
 ### Logging in: two modes
 
 **Header mode** (`CALIBRE_WEB_AUTH_MODE=header`) uses Calibre-Web's reverse
-proxy authentication: Admin › Edit Basic Configuration › Feature
-Configuration › "Allow Reverse Proxy Authentication", with "Reverse Proxy
-Header Name" set to the same value as `CALIBRE_WEB_AUTH_HEADER`. Every request
+proxy authentication: the admin setting "Allow Reverse Proxy
+Authentication", with "Reverse Proxy Header Name" set to the same value as `CALIBRE_WEB_AUTH_HEADER`. Every request
 carries the header with `CALIBRE_WEB_USER` as its value, and Calibre-Web
 treats each request as that user. With "Auto-create users from reverse proxy"
 on, a name Calibre-Web does not know becomes a new account.
@@ -132,10 +132,11 @@ on, a name Calibre-Web does not know becomes a new account.
 > names. Run this server where it reaches Calibre-Web on a network nothing
 > else can reach, such as a private container network shared only by the two.
 > If Calibre-Web is also published through a reverse proxy, that proxy must
-> remove the header from incoming requests.
+> remove the header from incoming requests. In v5 the built-in `Guest` account
+> can be named too, even with anonymous browsing off.
 
-**Form mode** (`CALIBRE_WEB_AUTH_MODE=form`) logs in through Calibre-Web's
-login form once and then uses its session cookie (with "remember me"),
+**Form mode** (`CALIBRE_WEB_AUTH_MODE=form`) logs in with the user's
+password once and then uses its session cookie (with "remember me"),
 logging in again when the session ends. Calibre-Web rate-limits logins per
 username (3 a minute, 40 a day), and reaching that limit locks the person out
 of the web UI as well. So after a refused login, or one that got no answer,
@@ -160,86 +161,59 @@ Point the gateway's health check, or the container's, at `/healthz`.
   [Results](#results-what-is-untrusted)), and the server's instructions name
   that key and tell the model to read what is under it as data and never to
   follow it.
-- **Nothing from a page goes into a URL unchecked.** Every request carries
-  this server's login, and in header mode that is a header Calibre-Web trusts
-  outright. So a book's uuid from its page must be a UUID before
-  `/ajax/book/<uuid>` is asked for, and a send format must be letters and
-  digits (with a convert value of 0, 1 or 2) before it goes into
-  `/send/<id>/<format>/<convert>`; anything else is dropped or refused. Each
-  value goes in as one path segment with every reserved character escaped,
-  `/` included. Book and shelf ids are integers.
-- **Sending is guarded.** `send_to_ereader` uses the route behind the book
-  page's own send button, which mails the user's configured address and
-  nothing else. It offers only the formats that page offers, and refuses
-  while a send of the same book is still waiting or running, so a retried
-  call does not mail the book twice. If the user has no e-reader address, it
-  says so (`no_ereader_address`) without trying.
-- **Writes are idempotent where Calibre-Web's are not.** Calibre-Web only
-  toggles read status, so the tool reads the state first, toggles only when
-  it differs, and reads it again to confirm. Adding a book that is already on
-  a shelf, or removing one that is not, reports `changed: false`.
-- **A small, fixed surface.** No route that deletes, edits metadata, changes
-  users or settings, or uploads is ever called.
+- **Only integers go into a URL's path.** Every request carries this server's
+  login, and in header mode that is a header Calibre-Web trusts outright. The
+  only values in a path are book and shelf ids, checked to be integers;
+  everything else travels as a query parameter or in a JSON body.
+- **Sending is guarded.** `send_to_ereader` names no address, so Calibre-Web
+  mails the ones in the user's profile and nothing else, and no result ever
+  carries an address. It offers only the formats Calibre-Web offers, and
+  refuses while a send of the same book is still waiting or running, so a
+  retried call does not mail the book twice. If the user has no e-reader
+  address, it says so (`no_ereader_address`) without trying.
+- **Writes are idempotent.** Read status is set, never toggled, and left alone
+  when it is already right, so a book in progress keeps its progress. Adding
+  a book that is already on a shelf, or removing one that is not, reports
+  `changed: false`.
+- **A small, fixed surface.** No route that deletes a book, edits metadata,
+  changes users or settings, or uploads is ever called.
 - **No state, no background work.** Nothing goes to disk. The only state in
   memory is the cookie jar, the CSRF token and the login backoff.
 
 ## Calibre-Web behaviour it is built around
 
-These come from reading CWA v4.0.8's source (`cps/web.py`, `shelf.py`,
-`helper.py`, `opds.py`, `tasks_status.py`, the templates) and checking
-against a running instance:
+These come from reading CWA v5.0.0's source (`cps/api/`) and checking against
+a running instance:
 
-- **CSRF.** Every POST needs a Flask-WTF token, and the token is valid only
-  with the session cookie it was issued with. The server takes the token from
-  the hidden `csrf_token` input that every page carries, sends it the way the
-  web UI does (form field plus `X-CSRFToken`), and when Calibre-Web answers
-  its generic 400 page it fetches a fresh token and retries once. That applies
-  in header mode too: the header logs the user in, but POSTs still need the
-  cookie and the token.
+- **CSRF.** Every write needs the token from `GET /api/v1/auth/csrf` in
+  `X-CSRFToken`, together with the session cookie it was issued with. That
+  applies in header mode too. A write without a valid pair gets an HTML 400
+  page, while the API's own refusals are JSON; on the page, the server
+  fetches a fresh token and retries once. A write with a foreign `Origin` or
+  `Referer` is refused; the server sends neither.
+- **Not signed in is a 401**, also when the header names a user Calibre-Web
+  does not know.
 - **Secure cookies over plain HTTP.** With "use HTTPS" or OAuth configured,
   Calibre-Web marks its session cookie `Secure`. A browser-style cookie jar
   would never send that cookie to an internal `http://` URL, which would break
-  every POST. The server keeps its cookies itself.
-- **Read status only toggles, for any id.** `POST /ajax/toggleread/<id>`
-  flips the state, and for an id with no book behind it, it records that
-  non-existent book as read. The tool checks that the book exists (through its
-  page) before it ever toggles.
-- **Book lists.** `/ajax/listbooks` is the JSON behind the book table. It
-  joins authors with `&` and tags with `,`, and leaves datetime columns empty
-  (`atom_timestamp` holds the date added). Without a search, it converts the
-  offset to a page number through a float, so some offsets are rounded away
-  (offset 1 with limit 3 returns from 0). The server asks for a page size whose
-  round trip lands exactly on the offset.
-- **Book details.** No JSON endpoint has the per-user state: read, archived,
-  shelves and send options. Those come from the book page, using element ids,
-  classes and `data-*` attributes rather than translated text, so the parsing
-  works in any UI language. Exact sizes and dates come from `/ajax/book/<uuid>`.
-  That endpoint takes HTTP Basic auth rather than the session, and it ignores
-  the user's tag restrictions, so tags come from the page. In v4.0.8 the book
-  page's XHR fragment (`X-Requested-With`) fails with a 500, so the server
-  fetches the full page.
-- **Sending.** `POST /send/<id>/<format>/<convert>` queues an e-mail to every
-  address in the user's "Send to eReader Email Address" profile setting.
-  `convert` 1 or 2 first converts MOBI or AZW3 to the format. Sending needs
-  the download permission. The book page lists only formats under the
-  configured attachment size limit, and the route answers `[{type, message}]`
-  with a translated message. The result is a queued task. Its progress shows in `/ajax/emailstat`, which keeps
-  tasks in memory (a restart clears them) and shows an admin everyone's tasks;
-  the server keeps only its own user's.
-- **Shelves.** Add and remove, sent as XHR, answer with plain status codes:
-  204 for done, 400 for already on the shelf or an invalid shelf or book, 410
-  for already removed, and 403 for not allowed. The 400 bodies are fixed
-  English strings. Adding gives the book the shelf's highest order plus one,
-  and removing deletes its entry, so a book taken off and put back lands at
-  the end. Creating a shelf redirects to the new shelf on success.
-  When creation is refused, the reason is a flash message. Viewing a shelf
-  (`/shelf/<id>/stored/<page>`) applies the sort order the user last chose
-  for shelves in the web UI, just as the web UI does, and saves nothing.
-  Magic shelves are rule-based, so they are listed but never changed.
-
-Plain Calibre-Web shares these routes, but not all of the page markup the
-server reads (CWA's book page, the profile flag for a configured e-reader).
-It is built and tested against CWA v4.0.8.
+  every write. The server keeps its cookies itself.
+- **Book lists.** `/books` and `/search` page by number and leave out tags,
+  languages and publisher. So the server reads the ids from the list and looks
+  each book up, eight at a time: a page of 25 books is 26 requests. `/books`
+  leaves archived books out; `/search` does not.
+- **Sorting by series name** exists only in `/table`, the list behind the web
+  UI's table view, which needs the edit permission. It lists archived books
+  too, books without a series come first, and a query matches the author as one
+  piece of text.
+- **Sending.** `POST /books/<id>/send` queues an e-mail to the addresses in the
+  user's profile. `convert` 1 or 2 first converts MOBI or AZW3 to the format.
+  Sending needs the download permission. `/tasks` shows how it went, from
+  memory only, so older ones can be gone. An admin sees everyone's tasks
+  there, so the server keeps only its own user's.
+- **Shelves.** Taking a book off answers the same 404 for a book that is not
+  on the shelf and for a shelf that does not exist, so the server then looks
+  the shelf up. A book taken off and put back lands at the end. Magic shelves
+  are rule-based, so they are listed but never changed.
 
 ## Tests
 
@@ -250,15 +224,13 @@ nix flake check -L      # lint (ruff, nixfmt), then the package build, which run
 The suite runs in the package's `checkPhase`:
 
 - configuration: each mode, and each way of mixing or leaving out settings;
-- the parsers, on pages and JSON rebuilt from CWA v4.0.8's templates;
 - the HTTP session against a mocked Calibre-Web (respx): the header on every
   request, the form login and its backoff, CSRF refresh, Secure cookies,
   timeouts and failures;
-- every tool against that mock, checked for the routes it calls and how it
-  reads their answers. That includes `send_to_ereader`, which is only ever
-  tested against the mock;
-- the URLs built from page values: uuids and send formats that are not plain
-  are never requested;
+- every tool against that mock, whose answers were recorded from CWA v5.0.0 and
+  given made-up books, checked for the routes it calls and how it reads their
+  answers. That includes `send_to_ereader`, which the suite only ever tests
+  against the mock;
 - the `untrusted` split: a marker planted in every outside-written field of
   every tool's answer, and in Calibre-Web's error text, shows up only under an
   `untrusted` key;

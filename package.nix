@@ -1,7 +1,7 @@
 # calibre-web-mcp: the server, with its whole test suite in checkPhase —
-# config, the HTML/JSON parsers on pages shaped like Calibre-Web-Automated's,
-# the HTTP session (both auth modes, CSRF, login backoff), every tool against
-# a mocked Calibre-Web, and the MCP layer through the SDK's own client.
+# config, the HTTP session (both auth modes, CSRF, login backoff), every tool
+# against a mocked Calibre-Web-Automated v5 API, and the MCP layer through the
+# SDK's own client.
 {
   lib,
   python3Packages,
@@ -9,7 +9,7 @@
 
 python3Packages.buildPythonApplication {
   pname = "calibre-web-mcp";
-  version = "0.3.0";
+  version = "0.4.0";
   pyproject = true;
 
   src = lib.fileset.toSource {
@@ -25,7 +25,6 @@ python3Packages.buildPythonApplication {
   build-system = [ python3Packages.setuptools ];
 
   dependencies = with python3Packages; [
-    beautifulsoup4
     httpx
     jsonschema
     mcp
@@ -46,7 +45,7 @@ python3Packages.buildPythonApplication {
   pythonImportsCheck = [ "calibre_web_mcp" ];
 
   meta = {
-    description = "MCP server for Calibre-Web: search the library, read status, shelves, send to e-reader";
+    description = "MCP server for Calibre-Web-Automated: search the library, read status, shelves, send to e-reader";
     homepage = "https://github.com/uru-sh/calibre-web-mcp";
     license = lib.licenses.mit;
     mainProgram = "calibre-web-mcp";

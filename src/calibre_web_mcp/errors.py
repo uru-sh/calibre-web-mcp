@@ -1,6 +1,6 @@
 """Typed errors. Every failure a tool reports has a `kind` the model can act on.
 
-The message is this server's own text. Anything Calibre-Web said (a flash
+The message is this server's own text. Anything Calibre-Web said (the text of a
 message, a response body, the answer of its send route) goes under the
 error's "untrusted" key instead, through `upstream_text`."""
 

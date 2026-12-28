@@ -1,4 +1,4 @@
-"""Shared fixtures: settings for both auth modes and a Calibre-Web mocked with respx."""
+"""Shared fixtures: settings for both auth modes and a Calibre-Web API mocked with respx."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ import pytest
 import respx
 
 sys.path.insert(0, str(Path(__file__).parent))
+
+from api import API, csrf  # noqa: E402
 
 from calibre_web_mcp.client import CalibreWeb  # noqa: E402
 from calibre_web_mcp.config import FormAuth, HeaderAuth, Settings  # noqa: E402
@@ -44,7 +46,8 @@ class Clock:
 
 @pytest.fixture()
 def router() -> Iterator[respx.Router]:
-    r = respx.Router(base_url=BASE, assert_all_called=False)
+    r = respx.Router(base_url=BASE + API, assert_all_called=False)
+    r.get("/auth/csrf").mock(return_value=csrf())
     yield r
 
 
@@ -62,17 +65,5 @@ def make(router: respx.Router, clock: Clock) -> Callable[..., tuple[CalibreWeb, 
     return build
 
 
-def html(text: str, status: int = 200, **headers: str) -> httpx.Response:
-    return httpx.Response(status, text=text, headers={"content-type": "text/html; charset=utf-8", **headers})
-
-
-def redirect(location: str, status: int = 302, **headers: str) -> httpx.Response:
-    return httpx.Response(
-        status,
-        text="<a>Redirecting...</a>",
-        headers={"location": location, "content-type": "text/html; charset=utf-8", **headers},
-    )
-
-
 def requests_to(router: respx.Router, method: str, path: str) -> list[httpx.Request]:
-    return [c.request for c in router.calls if c.request.method == method and c.request.url.path == path]
+    return [c.request for c in router.calls if c.request.method == method and c.request.url.path == API + path]

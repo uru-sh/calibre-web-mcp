@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0 — 2026-12-28
+
+Needs Calibre-Web-Automated v5.0.0 or newer. v5 replaced the pages this server
+read with a JSON API, and the server now uses that alone: an older version, or
+plain Calibre-Web, no longer works. The tools keep their names and arguments.
+What a caller can notice:
+
+- Without a query, `search_books` and `recent_books` leave archived books out,
+  as v5's own library page does. A search still finds them.
+- `sort: "series"` needs Calibre-Web's edit permission, and says `forbidden`
+  without it.
+- `get_shelf` lists a shelf in its own order, no longer in the order last
+  chosen in the web UI, and author names are never shortened.
+- `send_to_ereader`'s result has no `untrusted.message`: v5 sends no text with a
+  success. A refused read status has its text under `untrusted.reason`, where
+  it was `untrusted.response`.
+- A shelf's name can have 100 characters, v5's limit (was 200).
+- Marking a book unread leaves one in progress alone.
+
+Inside: no HTML is parsed any more, and `beautifulsoup4` is gone.
+
 ## 0.3.0 — 2026-12-05
 
 No tool changes its name, arguments or result.
